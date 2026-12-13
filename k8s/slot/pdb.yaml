@@ -1,0 +1,32 @@
+# PodDisruptionBudget for one slot. Limits VOLUNTARY evictions: kubectl drain,
+# node pool upgrades, autoscaler scale-down. It does not protect against a
+# node crashing, and it doesn't affect Deployment updates.
+#
+# One pod is one complete chain, so this budget guarantees whole chains:
+# with 3 replicas, a drain can never leave fewer than 2 chains Ready.
+# Every eviction costs ~4 min (the replacement has to load its data), and
+# while a replacement is loading, further evictions are blocked. That paces
+# a node upgrade to one node per ~4 min automatically.
+#
+# Each slot has its own budget (the `slot` label is added to the selector by
+# k8s/blue and k8s/green), so during a release the live slot keeps >= 2 chains
+# regardless of what the new slot is doing.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: chain
+spec:
+  # maxUnavailable instead of minAvailable: it follows the replica count, so
+  # a retired slot (0 replicas) never blocks a drain, and it can't block all
+  # drains forever the way minAvailable = replicas would.
+  # With replicas: 3 this means "at least 2 chains".
+  maxUnavailable: 1
+
+  # Pods that aren't Ready (still loading, or stuck) may always be evicted.
+  # Evicting them costs no serving capacity, and with the default policy a
+  # stuck pod could block node maintenance indefinitely.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+
+  selector:
+    matchLabels:
+      app: chain

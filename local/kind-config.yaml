@@ -1,0 +1,54 @@
+# Local test cluster (kind = Kubernetes in Docker) that mimics the production
+# layout closely enough to test blue-green releases and node upgrades:
+#
+#   - 1 control plane
+#   - 1 "system" worker for Argo CD, the smoke test and the test monitor
+#   - 7 "chain" workers, labelled pool=chain and tainted, spread over 3 zones
+#
+# Why 7 chain workers: a release runs 3 live + 3 new chains (one per node,
+# per slot), and a node upgrade needs 1 spare node for the evicted chain.
+#
+# Needs a kind version whose default node image is Kubernetes 1.30 or newer
+# (native sidecars, preStop sleep action). Give Docker at least ~12 GB of
+# memory: during a release, 6 chains x 3 JVMs run at once.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: chain
+nodes:
+  - role: control-plane
+
+  # Everything that is not the chain runs here (no taint).
+  - role: worker
+    labels:
+      pool: system
+
+  # The chain node pool. The taint keeps everything else off these nodes,
+  # like the dedicated pool in production; the chain pods tolerate it.
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-a }
+    kubeadmConfigPatches: &chainTaint
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - key: pool
+              value: chain
+              effect: NoSchedule
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-b }
+    kubeadmConfigPatches: *chainTaint
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-c }
+    kubeadmConfigPatches: *chainTaint
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-a }
+    kubeadmConfigPatches: *chainTaint
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-b }
+    kubeadmConfigPatches: *chainTaint
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-c }
+    kubeadmConfigPatches: *chainTaint
+  - role: worker
+    labels: { pool: chain, topology.kubernetes.io/zone: zone-a }
+    kubeadmConfigPatches: *chainTaint

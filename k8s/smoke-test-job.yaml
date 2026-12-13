@@ -1,0 +1,50 @@
+# Smoke test run by Argo CD on EVERY sync, before chain-active is applied.
+# It tests the slot that chain-active is about to point to (TARGET_SLOT is
+# copied from chain-active's selector by `replacements` in
+# k8s/kustomization.yaml).
+#   - Release/switch: tests the new slot through chain-<slot> before any
+#     production traffic reaches it.
+#   - Any other sync: re-tests the live slot; harmless and quick.
+# The test itself is smoke-test/smoke-test.sh.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: chain-smoke-test
+  annotations:
+    # A Sync hook: run during the sync, not kept as a normal resource.
+    argocd.argoproj.io/hook: Sync
+    # Between the slots (wave 0) and the traffic switch (wave 2). Argo CD
+    # only runs this after every wave-0 resource is Healthy, i.e. after the
+    # new slot has finished loading.
+    argocd.argoproj.io/sync-wave: "1"
+    # Delete the previous run before creating the new one, so the fixed name
+    # can be reused. The last run stays around for its logs.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  # A failed test must stop the sync, not be retried until it passes by luck.
+  backoffLimit: 0
+  # Fails the hook (and the sync) if the test hangs.
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      # Same pull credentials as the chain (optional, see slot/deployment.yaml).
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: smoke-test
+          # Placeholder; `images:` in k8s/kustomization.yaml sets registry and tag
+          # (scripts/slot.sh keeps it at the version being released).
+          image: chain-smoke-test
+          env:
+            - name: TARGET_SLOT
+              # Replaced with chain-active's slot (k8s/kustomization.yaml).
+              value: set-by-kustomization
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 64Mi

@@ -1,0 +1,9 @@
+# Generic slot: Deployment, PDB and Service without a slot name.
+# Used twice, by k8s/blue and k8s/green, so both slots are always identical
+# apart from their images and replica counts.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - pdb.yaml
+  - service.yaml

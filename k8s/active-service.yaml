@@ -1,0 +1,21 @@
+# Production traffic, and THE traffic switch: `slot` in the selector below
+# decides which slot gets it. Changed only by scripts/slot.sh (switch,
+# release, rollback). The commit history of this file is the history of
+# which version was live when.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chain-active
+  annotations:
+    # Sync wave 2: applied only after both slots are Healthy (wave 0) and the
+    # smoke test against the target slot has passed (wave 1). If either
+    # fails, Argo CD stops the sync and traffic stays where it was.
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  selector:
+    app: chain
+    slot: green
+  ports:
+    - name: http
+      port: 8080
+      targetPort: a-http

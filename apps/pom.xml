@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Parent build for the three dummy services and their shared code.
+  Build everything from this folder: mvn -B verify
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- Spring Boot's parent manages all dependency and plugin versions. Latest release
+         as of December 2026 (4.2.0); keep to the newest patch for bug and security fixes. -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.2.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.example.chain</groupId>
+    <artifactId>chain-parent</artifactId>
+    <version>0.0.0</version>
+    <packaging>pom</packaging>
+
+    <properties>
+        <!-- Latest LTS Java version; matches the eclipse-temurin:25-jre runtime image. -->
+        <java.version>25</java.version>
+    </properties>
+
+    <modules>
+        <module>chain-common</module>
+        <module>service-a</module>
+        <module>service-b</module>
+        <module>service-c</module>
+    </modules>
+</project>

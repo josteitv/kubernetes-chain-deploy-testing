@@ -1,0 +1,18 @@
+# Fixed Service for one slot (becomes chain-blue / chain-green).
+# Always points at that slot, live or not. Used by the smoke test and for
+# manual testing of a new release before traffic is switched to it.
+# Production traffic uses chain-active (k8s/active-service.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: chain
+spec:
+  selector:
+    # `slot` is added by the labels transformer in k8s/blue and k8s/green.
+    app: chain
+  ports:
+    - name: http
+      port: 8080
+      # Only service-a is exposed; b and c are reached via localhost inside
+      # the pod.
+      targetPort: a-http

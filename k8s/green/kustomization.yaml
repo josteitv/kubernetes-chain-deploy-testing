@@ -1,0 +1,22 @@
+# The green slot: chain-green Deployment, PDB and Service.
+# Identical to k8s/blue apart from the name; see the comments there.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../slot
+
+nameSuffix: -green
+
+labels:
+  - pairs:
+      slot: green
+    includeSelectors: true
+
+images:
+  - name: service-a
+    newName: service-a-green
+  - name: service-b
+    newName: service-b-green
+  - name: service-c
+    newName: service-c-green

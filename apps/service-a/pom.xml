@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- service-a: Entrypoint of the chain. The only service that receives traffic from outside the pod; calls service-b. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.example.chain</groupId>
+        <artifactId>chain-parent</artifactId>
+        <version>0.0.0</version>
+    </parent>
+
+    <artifactId>service-a</artifactId>
+
+    <dependencies>
+        <!-- Web, actuator, simulated data load and shared settings. -->
+        <dependency>
+            <groupId>com.example.chain</groupId>
+            <artifactId>chain-common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- Fixed jar name (service-a.jar), so the Dockerfile can copy it without knowing the version. -->
+        <finalName>${project.artifactId}</finalName>
+        <plugins>
+            <!-- Packages an executable jar with all dependencies. -->
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

@@ -1,0 +1,41 @@
+# Argo CD Application for the chain. Apply once to the Argo CD namespace
+# (local/setup.sh app does it); after that, every commit to k8s/ is synced
+# automatically.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: chain
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/josteitv/kubernetes-chain-deploy-testing.git
+    targetRevision: main
+    # Argo CD runs Kustomize on this folder itself. No extra plugins or
+    # transformer files are needed: the manifests use only built-in kinds.
+    path: k8s
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: chain
+  syncPolicy:
+    automated:
+      # Remove resources that were deleted from Git.
+      prune: true
+      # Undo manual changes in the cluster. The traffic switch must only
+      # happen through Git (k8s/active-service.yaml), so a hand-edited
+      # chain-active selector is reverted.
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      # A sync that fails for a transient reason (API timeout, flaky smoke
+      # test) is retried a couple of times. The slots keep running in the
+      # meantime, so a retry doesn't restart the load.
+      limit: 2
+      backoff:
+        duration: 1m
+        factor: 2
+        maxDuration: 5m
+  # Argo CD waits for each sync wave to be Healthy, so a release sync takes
+  # ~4 min. If your Argo CD installation has a sync timeout configured,
+  # keep it above 10 min (the Deployment's progressDeadlineSeconds).

@@ -1,0 +1,57 @@
+# Renders k8s/ and checks the result before Argo CD ever sees it:
+#   1. kustomize build must succeed,
+#   2. kubeconform: every resource is valid against the Kubernetes schemas,
+#   3. scripts/check-manifests.sh: the blue/green wiring is correct (slot
+#      labels in all selectors, smoke test pointing at the live slot, ...).
+# Runs on every pull request and push that touches the manifests, including the
+# commits made by the Deploy workflow.
+name: Validate manifests
+
+on:
+  pull_request:
+    paths:
+      - k8s/**
+      - scripts/check-manifests.sh
+      - .github/workflows/validate-manifests.yml
+  push:
+    branches: [main]
+    paths:
+      - k8s/**
+      - scripts/check-manifests.sh
+      - .github/workflows/validate-manifests.yml
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a new release can't change the rendered output or the checks
+  # unnoticed. Latest releases as of December 2026; keep KUSTOMIZE_VERSION
+  # in step with deploy.yml, so CI checks what the Deploy workflow renders.
+  KUSTOMIZE_VERSION: 5.8.3
+  KUBECONFORM_VERSION: 0.8.0
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install kustomize and kubeconform
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -sSfL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C "$HOME/bin" kustomize
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C "$HOME/bin" kubeconform
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Render
+        run: kustomize build k8s > rendered.yaml
+
+      - name: Validate against Kubernetes schemas
+        # -strict: unknown fields are errors (catches typos like "replcas").
+        run: kubeconform -strict -summary rendered.yaml
+
+      - name: Check blue/green wiring
+        run: scripts/check-manifests.sh rendered.yaml

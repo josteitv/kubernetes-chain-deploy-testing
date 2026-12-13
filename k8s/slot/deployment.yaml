@@ -1,0 +1,320 @@
+# One slot of the service chain: service-a -> service-b -> service-c.
+#
+# The whole chain runs in ONE pod (three containers). That is what makes node
+# upgrades safe:
+#   - An eviction always removes a complete chain, never a single link.
+#   - The replacement is scheduled as one unit; no pod affinity is needed, so
+#     it can never get stuck waiting for "its" anchor on a cordoned node.
+#   - One PDB protects whole chains, so "at least two pods per service" is the
+#     same as "at least two complete chains".
+#
+# This file is generic. k8s/blue and k8s/green turn it into chain-blue and
+# chain-green by adding a name suffix and the `slot` label (see their
+# kustomization.yaml). Do not add the slot label here.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chain
+  labels:
+    # Lets kubectl and Kustomize patches find both slots' Deployments by
+    # label (`kubectl get deploy -l app=chain`). Without it a labelSelector
+    # patch target silently matches nothing.
+    app: chain
+  annotations:
+    # Argo CD sync wave 0: both slots are applied first. Argo CD waits until
+    # every wave-0 resource is Healthy (all pods Ready, ~4 min after a
+    # change) before it runs the smoke test (wave 1) and switches traffic
+    # (wave 2).
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  # Normal number of complete chains. Set per slot by `replicas:` in
+  # k8s/kustomization.yaml
+  # (3 for a slot that is live or being released, 0 for a retired slot).
+  replicas: 3
+
+  # If no progress is made for 10 min, the Deployment goes Degraded and Argo
+  # CD stops the sync before the switch. A healthy slot is Ready in ~4 min
+  # (JVM start, 2-min load, minReadySeconds), and the slowest load the app
+  # accepts (CHAIN_WARMUP_TIMEOUT, 5 min) still fits, so only a broken
+  # release hits it. Same as Kubernetes' default, but set explicitly because
+  # it must grow with the warm-up (scripts/check-manifests.sh checks this).
+  progressDeadlineSeconds: 600
+
+  # A pod must stay Ready for 30s before it counts as available. Catches pods
+  # that pass readiness after loading and fail straight away.
+  minReadySeconds: 30
+
+  # Old ReplicaSets kept (at 0 replicas) for `kubectl rollout history`.
+  revisionHistoryLimit: 3
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Never remove a running chain before its replacement is ready. Normally
+      # only the idle slot is changed, so this is a safety net: if the live
+      # slot is ever edited by mistake, it still never drops below 3 chains.
+      maxUnavailable: 0
+      # One extra chain at a time if a slot that still has pods is updated.
+      # A retired slot (0 replicas) has no old pods, so a release starts all
+      # 3 new pods at once and this doesn't slow it down.
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      # The `slot` label is added here by the labels transformer in
+      # k8s/blue and k8s/green. The selector is immutable after creation.
+      app: chain
+
+  template:
+    metadata:
+      labels:
+        app: chain
+    spec:
+      # Total time from SIGTERM to SIGKILL for the WHOLE pod. Shutdown is
+      # sequential: service-a first (10s preStop + up to 30s graceful
+      # shutdown), then the sidecars in reverse order, service-b (30s) and
+      # service-c (30s). 120s covers that with margin.
+      terminationGracePeriodSeconds: 120
+
+      # Credentials for pulling the images from GitHub Container Registry, if
+      # the packages are private (create with local/setup.sh or kubectl).
+      # If the Secret doesn't exist, Kubernetes logs a warning and pulls
+      # anonymously, which works for public packages.
+      imagePullSecrets:
+        - name: ghcr-pull
+
+      # The containers' own user (UID 10001, set in the Dockerfile) must not
+      # be root; Kubernetes refuses to start them otherwise.
+      securityContext:
+        runAsNonRoot: true
+
+      # Run only on the dedicated chain node pool. Size its nodes for exactly
+      # one chain pod (see resources below), so each node holds one chain and
+      # a node drain takes out exactly one.
+      nodeSelector:
+        pool: chain
+      tolerations:
+        # The pool is tainted so other workloads can't take the space a
+        # replacement chain needs during a node upgrade.
+        - key: pool
+          operator: Equal
+          value: chain
+          effect: NoSchedule
+
+      topologySpreadConstraints:
+        # Spread the chains of a slot over nodes. With nodes sized for one
+        # chain this is mostly a safeguard; with larger nodes it stops two
+        # chains of one slot from sharing a node (one drain = two chains lost).
+        # The labels transformer in k8s/blue and k8s/green adds `slot` to
+        # these labelSelectors (includeSelectors), so blue and green are
+        # spread independently. Do NOT also list `slot` in matchLabelKeys:
+        # the API server then rejects every pod ("exists in both
+        # matchLabelKeys and labelSelector") while still accepting the
+        # Deployment, so the slot silently never starts.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: chain
+        # Spread over zones, so a zone outage or a zone-by-zone node upgrade
+        # can't take out every chain at once. ScheduleAnyway: if a zone has no
+        # free node, a replacement still starts elsewhere rather than staying
+        # Pending and leaving the slot one chain short.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: chain
+
+      # service-c and service-b run as native sidecars (init containers with
+      # restartPolicy: Always, Kubernetes 1.29+). Two reasons:
+      #   1. Start order c -> b -> a: each sidecar must pass its startup probe
+      #      before the next container starts. The startup probes only wait
+      #      for the web server (~1 min), not for the data load, so the three
+      #      loads still run in PARALLEL (~4 min in all, not ~9).
+      #   2. Stop order a -> b -> c: sidecars are stopped after the main
+      #      container has exited, so service-a can finish its in-flight
+      #      requests while b and c still answer.
+      # Sidecar readiness counts towards pod readiness: the pod is Ready (and
+      # receives traffic) only when all three services have finished loading.
+      initContainers:
+        - name: service-c
+          # Placeholder; renamed per slot (service-c-blue/-green) and then
+          # set to the real image and tag by k8s/kustomization.yaml.
+          image: service-c
+          restartPolicy: Always
+          ports:
+            # All containers share the pod's network, so every service needs
+            # its own ports.
+            - name: c-http
+              containerPort: 8100
+            - name: c-mgmt
+              containerPort: 8101
+          env:
+            - name: SERVER_PORT
+              value: "8100"
+            - name: MANAGEMENT_SERVER_PORT
+              value: "8101"
+            # Simulated data load: 2 min, short enough for quick test rounds.
+            # TIMEOUT is the deadline that catches a hung load; keep it well
+            # above DURATION, and below progressDeadlineSeconds.
+            - name: CHAIN_WARMUP_DURATION
+              value: 2m
+            - name: CHAIN_WARMUP_TIMEOUT
+              value: 5m
+          resources:
+            # Sized for the dummy services, which only wait instead of
+            # processing data, so 3 chains x 3 JVMs fit on a laptop (local
+            # kind cluster). A service that really processes data needs more
+            # CPU: a CPU-starved load takes longer and runs into the warm-up
+            # deadline.
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              # Memory limit above the request so a JVM spike isn't killed
+              # straight away; no CPU limit, so start-up can use idle CPU on
+              # the node.
+              memory: 512Mi
+          startupProbe:
+            # Only waits for the web server and Spring context (liveness turns
+            # UP before the data load starts). Lets service-b start without
+            # waiting for the load. Budget: 36 x 5s = 3 min for JVM start-up.
+            # The deadline for the data load itself is enforced in the app
+            # (DataWarmup, chain.warmup.timeout).
+            httpGet:
+              path: /actuator/health/liveness
+              port: c-mgmt
+            periodSeconds: 5
+            failureThreshold: 36
+            timeoutSeconds: 3
+          readinessProbe:
+            # 503 while loading, 200 once loaded. Keeps the pod NotReady until
+            # service-c is usable, and takes it out of traffic if it breaks.
+            httpGet:
+              path: /actuator/health/readiness
+              port: c-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            # Own JVM state only. A restart means loading again, so
+            # liveness must never depend on anything outside this container.
+            # Restarts this container only, not the whole pod.
+            httpGet:
+              path: /actuator/health/liveness
+              port: c-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+
+        - name: service-b
+          image: service-b
+          restartPolicy: Always
+          ports:
+            - name: b-http
+              containerPort: 8090
+            - name: b-mgmt
+              containerPort: 8091
+          env:
+            - name: SERVER_PORT
+              value: "8090"
+            - name: MANAGEMENT_SERVER_PORT
+              value: "8091"
+            # Next link in the chain. localhost always means "the service-c
+            # in this pod", so calls never leave the node or the slot.
+            - name: SERVICE_C_URL
+              value: http://localhost:8100
+            # Simulated data load, as for service-c.
+            - name: CHAIN_WARMUP_DURATION
+              value: 2m
+            - name: CHAIN_WARMUP_TIMEOUT
+              value: 5m
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 512Mi
+          startupProbe:
+            # Same as service-c: web server up, not data loaded.
+            httpGet:
+              path: /actuator/health/liveness
+              port: b-mgmt
+            periodSeconds: 5
+            failureThreshold: 36
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: b-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: b-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+
+      containers:
+        - name: service-a
+          image: service-a
+          ports:
+            - name: a-http
+              containerPort: 8080   # the only port that receives outside traffic
+            - name: a-mgmt
+              containerPort: 8081
+          env:
+            - name: SERVER_PORT
+              value: "8080"
+            - name: MANAGEMENT_SERVER_PORT
+              value: "8081"
+            - name: SERVICE_B_URL
+              value: http://localhost:8090
+            # Simulated data load, as for service-c.
+            - name: CHAIN_WARMUP_DURATION
+              value: 2m
+            - name: CHAIN_WARMUP_TIMEOUT
+              value: 5m
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: a-mgmt
+            periodSeconds: 5
+            failureThreshold: 36
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: a-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: a-mgmt
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              # Removing the pod from Service endpoints happens in parallel to
+              # SIGTERM. Waiting 10s first lets kube-proxy and load balancers
+              # stop sending new requests before Spring starts shutting down.
+              # Built-in sleep action (Kubernetes 1.30+): works without a shell
+              # in the image, e.g. distroless. Only service-a needs it; b and c
+              # get no outside traffic and are stopped after a has exited.
+              sleep:
+                seconds: 10

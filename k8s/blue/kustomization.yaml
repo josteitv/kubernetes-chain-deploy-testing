@@ -1,0 +1,28 @@
+# The blue slot: chain-blue Deployment, PDB and Service.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../slot
+
+# chain -> chain-blue for the Deployment, PDB and Service.
+nameSuffix: -blue
+
+labels:
+  - pairs:
+      slot: blue
+    # Also adds the label to the Deployment selector, the pod template, the
+    # PDB selector and the Service selector. That keeps the two slots' pods,
+    # budgets and Services completely separate.
+    includeSelectors: true
+
+# Gives the blue slot its own image names. k8s/kustomization.yaml then sets each slot's
+# registry and tag separately (service-a-blue=...:2.0, service-a-green=...:2.1).
+# Without this, its `images:` would set both slots to one version.
+images:
+  - name: service-a
+    newName: service-a-blue
+  - name: service-b
+    newName: service-b-blue
+  - name: service-c
+    newName: service-c-blue

@@ -1,0 +1,46 @@
+# Shared Spring Boot settings for service-a, service-b and service-c (packaged in
+# chain-common, so every service gets them). Each service sets its own name and
+# ports in its application.properties; in Kubernetes the ports also come from
+# SERVER_PORT and MANAGEMENT_SERVER_PORT, because all three share one pod.
+
+server:
+  # On SIGTERM, stop accepting new requests and let running ones finish
+  # instead of cutting them off.
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose only what Kubernetes needs.
+        include: health
+  endpoint:
+    health:
+      probes:
+        # Adds /actuator/health/liveness and /actuator/health/readiness.
+        # Spring enables this automatically on Kubernetes; setting it makes
+        # local runs and tests behave the same.
+        enabled: true
+      group:
+        liveness:
+          # Only the JVM's own state. UP as soon as the Spring context has
+          # started, i.e. BEFORE the data load. The startup probes use this,
+          # so the next container in the pod can start without waiting
+          # for the load. A restart means loading again, so nothing external
+          # belongs here.
+          include: livenessState
+        readiness:
+          # REFUSING_TRAFFIC until DataWarmup has finished, then
+          # ACCEPTING_TRAFFIC. No downstream checks: b and c are in the same
+          # pod, and the pod is only Ready when all three are.
+          include: readinessState
+
+spring:
+  lifecycle:
+    # Upper limit per service for graceful shutdown. The pod's
+    # terminationGracePeriodSeconds (120s) covers a: 10s preStop + 30s,
+    # then b: 30s, then c: 30s, because they are stopped one after another.
+    timeout-per-shutdown-phase: 30s
+
+# chain.warmup.duration / timeout / mode: see WarmupProperties. Defaults are
+# 2m / 5m / NORMAL; override with CHAIN_WARMUP_DURATION etc.

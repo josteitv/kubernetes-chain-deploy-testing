@@ -1,0 +1,69 @@
+# The whole blue-green setup; Argo CD deploys this folder.
+#   slot/            one generic chain (Deployment, PDB, Service)
+#   blue/, green/    the two slots made from it: chain-blue, chain-green
+#   active-service   chain-active, the production Service = THE traffic switch
+#   smoke-test-job   tests the target slot before the switch
+# This file holds the release state: version and chain count per slot.
+# Edited by scripts/slot.sh (run by the Deploy workflow); avoid hand edits to
+# images/replicas so the script's checks stay valid.
+# No blank lines on purpose: the script edits this file with yq, which drops
+# them, so every deploy commit would also show unrelated whitespace changes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Own namespace, so nothing else in the cluster is touched or selected.
+namespace: chain
+resources:
+  - blue
+  - green
+  - active-service.yaml
+  - smoke-test-job.yaml
+# Version per slot. The live slot keeps its version; a release only changes
+# the idle slot's tags. The registry.example.com values are placeholders until
+# the first release, which replaces them with ghcr.io/<owner>/... .
+images:
+  - name: service-a-blue
+    newName: ghcr.io/josteitv/service-a
+    newTag: "main-1f155fe"
+  - name: service-b-blue
+    newName: ghcr.io/josteitv/service-b
+    newTag: "main-1f155fe"
+  - name: service-c-blue
+    newName: ghcr.io/josteitv/service-c
+    newTag: "main-1f155fe"
+  - name: service-a-green
+    newName: ghcr.io/josteitv/service-a
+    newTag: "main-1f155fe"
+  - name: service-b-green
+    newName: ghcr.io/josteitv/service-b
+    newTag: "main-1f155fe"
+  - name: service-c-green
+    newName: ghcr.io/josteitv/service-c
+    newTag: "main-1f155fe"
+  # The smoke test follows the most recently deployed version.
+  - name: chain-smoke-test
+    newName: ghcr.io/josteitv/chain-smoke-test
+    newTag: "main-1f155fe"
+# Chains per slot.
+#   3 = normal size, for the live slot and a slot being released.
+#   0 = retired. Retire the old slot once a release is confirmed, to free the
+#       nodes; until then it is a warm standby for an instant rollback.
+# Never set the live slot below 3: the PDB then allows going below 2 chains.
+# Both start at 0: nothing runs until the first release (see docs/testing.md).
+replicas:
+  - name: chain-blue
+    count: 0
+  - name: chain-green
+    count: 3
+# Copies the live slot into the smoke test, so it always tests the slot that
+# chain-active is about to point to.
+replacements:
+  - source:
+      kind: Service
+      name: chain-active
+      fieldPath: spec.selector.slot
+    targets:
+      - select:
+          kind: Job
+          name: chain-smoke-test
+        fieldPaths:
+          - spec.template.spec.containers.[name=smoke-test].env.[name=TARGET_SLOT].value

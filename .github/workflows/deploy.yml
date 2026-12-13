@@ -1,0 +1,110 @@
+# Blue-green operations, started by hand from the Actions tab.
+#
+# The workflow doesn't talk to the cluster. It runs scripts/slot.sh, which
+# commits the change to k8s/ in Git; Argo CD then does the actual work
+# (start the idle slot, wait ~4 min until it's Healthy, smoke-test it, switch
+# chain-active). The workflow is done once the commit is pushed; follow the
+# sync in the Argo CD UI. (It doesn't wait for Argo CD: the cluster is a local
+# kind cluster that GitHub's runners can't reach.)
+#
+# Repository setup (Settings), optional:
+#   - Secret DEPLOY_PUSH_TOKEN: a token allowed to push to main, if branch
+#     protection blocks the default GITHUB_TOKEN.
+name: Deploy
+run-name: "${{ inputs.action }} ${{ inputs.version }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "release = deploy + switch; deploy = idle slot only; switch/rollback = move traffic; retire = scale idle slot to 0"
+        type: choice
+        options: [release, deploy, switch, rollback, retire, status]
+        default: release
+        required: true
+      version:
+        description: "Image tag for release/deploy, e.g. 1.2.0 or main-abc1234 (from the CI summary)"
+        type: string
+        required: false
+
+# One operation at a time. A second one waits instead of racing the first;
+# never cancel a running one halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # commit the change to k8s/
+  packages: read    # check that the images exist
+
+env:
+  # Pinned; keep in step with validate-manifests.yml, so the render that
+  # slot.sh checks before committing matches the one CI checks.
+  KUSTOMIZE_VERSION: 5.8.3
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Only checks, renders and pushes a commit (~1 min); anything longer is
+    # stuck.
+    timeout-minutes: 10
+    env:
+      ACTION: ${{ inputs.action }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # Full history, so slot.sh can rebase its commit if main moved.
+          fetch-depth: 0
+          token: ${{ secrets.DEPLOY_PUSH_TOKEN || github.token }}
+
+      - name: Check inputs
+        run: |
+          if [[ "$ACTION" == "release" || "$ACTION" == "deploy" ]] && [[ -z "$VERSION" ]]; then
+            echo "::error::Action '$ACTION' needs a version."
+            exit 1
+          fi
+
+      - name: Install tools
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -sSfL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C "$HOME/bin" kustomize
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          # GitHub's Ubuntu runners include yq v4 (mikefarah); slot.sh checks it.
+          yq --version
+          # GHCR names are lowercase.
+          echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - name: Check that the images exist
+        # Fail here, before anything is committed, rather than leaving Argo CD
+        # with pods stuck in ImagePullBackOff.
+        if: inputs.action == 'release' || inputs.action == 'deploy'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for image in service-a service-b service-c chain-smoke-test; do
+            docker manifest inspect "${REGISTRY}/${image}:${VERSION}" > /dev/null \
+              || { echo "::error::Image ${REGISTRY}/${image}:${VERSION} not found. Run CI first."; exit 1; }
+            echo "found ${REGISTRY}/${image}:${VERSION}"
+          done
+
+      - name: Current state
+        run: scripts/slot.sh status
+
+      - name: Commit the change
+        if: inputs.action != 'status'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/slot.sh "$ACTION" ${VERSION:+"$VERSION"}
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${ACTION}"
+            echo '```'
+            scripts/slot.sh status 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

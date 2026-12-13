@@ -1,0 +1,116 @@
+# Builds and tests the services and publishes their container images.
+#
+#   Pull request          -> build + test + image build (nothing pushed)
+#   Push to main          -> images tagged main-<short sha>, for test releases
+#   Tag v1.2.3            -> images tagged 1.2.3, for production releases
+#
+# Images: ghcr.io/<owner>/service-a, service-b, service-c, chain-smoke-test.
+# All four always get the same tag, because the chain is released as a whole.
+# Deploying is a separate, manual step: the Deploy workflow.
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - apps/**
+      - smoke-test/**
+      - .github/workflows/ci.yml
+  push:
+    branches: [main]
+    # Path filters don't apply to tag pushes, so every v* tag builds.
+    tags: ['v*']
+    paths:
+      - apps/**
+      - smoke-test/**
+      - .github/workflows/ci.yml
+
+# Least privilege: read the code, write packages (GHCR images).
+permissions:
+  contents: read
+  packages: write
+
+# A newer push to the same branch makes an older, still running build pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          # Reuses downloaded Maven dependencies between runs.
+          cache: maven
+
+      - name: Build and test
+        working-directory: apps
+        # -ntp: no download progress lines in the log.
+        run: mvn -B -ntp verify
+
+      - name: Work out image version and registry
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="main-${GITHUB_SHA::7}"
+          fi
+          # GHCR image names must be lowercase; owner names may not be.
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "registry=${registry}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        # Pull requests only build; they never push.
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and on push, publish) images
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+          PUSH: ${{ github.event_name == 'push' }}
+        run: |
+          output="--output=type=image,push=${PUSH}"
+          # Links each package to this repository: it then shows up on the
+          # repo page and inherits the repo's access settings.
+          source_label="org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          for module in service-a service-b service-c; do
+            docker buildx build "$output" \
+              --file apps/Dockerfile \
+              --build-arg MODULE="$module" \
+              --build-arg VERSION="$VERSION" \
+              --label "$source_label" \
+              --tag "${REGISTRY}/${module}:${VERSION}" \
+              apps
+          done
+
+          docker buildx build "$output" \
+            --label "$source_label" \
+            --tag "${REGISTRY}/chain-smoke-test:${VERSION}" \
+            smoke-test
+
+      - name: Summary
+        if: github.event_name == 'push'
+        run: |
+          {
+            echo "### Images published"
+            echo ""
+            echo "Version: \`${{ steps.meta.outputs.version }}\`"
+            echo ""
+            echo "Deploy with the **Deploy** workflow, action \`release\`, version \`${{ steps.meta.outputs.version }}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
